@@ -33,16 +33,14 @@ export class VisionCrawler {
         console.log(`📸 비주얼 스크래핑 시작: platform=${platform}, url=${url}`);
 
         if (!GEMINI_API_KEY) {
-            console.error("❌ GEMINI_API_KEY가 설정되지 않았습니다.");
-            return [];
+            throw new Error("GEMINI_API_KEY가 설정되지 않았습니다.");
         }
 
         try {
             // 1. 스크린샷 캡처
             const screenshot = await this.captureReviewPage(url, platform, maxReviews, sortOrder);
             if (!screenshot) {
-                console.error("❌ 스크린샷 캡처 실패");
-                return [];
+                return []; // 후기 0건이 명시된 경우
             }
             console.log(`📷 스크린샷 캡처 완료 (${(screenshot.length / 1024).toFixed(1)}KB)`);
 
@@ -58,9 +56,6 @@ export class VisionCrawler {
             console.log(`✅ 비주얼 스크래핑 완료: ${posts.length}개 리뷰 추출`);
 
             return posts;
-        } catch (error: any) {
-            console.error(`❌ 비주얼 스크래핑 실패:`, error.message);
-            return [];
         } finally {
             await this.closeBrowser();
         }
@@ -158,90 +153,50 @@ export class VisionCrawler {
 
             return null;
         } catch (error: any) {
-            console.error(`❌ 브라우저 캡처 실패: ${error.message}`);
-            return null;
+            throw new Error(`브라우저 캡처 실패 (${platform}): ${error.message}`);
         }
     }
 
     /**
-     * 카카오맵 리뷰 페이지 캡처
-     * - '더보기' 버튼 반복 클릭으로 리뷰 로드
-     * - viewport 높이에 맞춰 리뷰 ~maxReviews개 캡처
+     * 지도 요청이 계속되는 동안에도 장소 패널의 후기 목록이 준비되면 캡처한다.
      */
     private async captureKakaoMap(page: Page, url: string, maxReviews: number, sortOrder: "latest" | "relevant" = "relevant"): Promise<Buffer | null> {
-        console.log("🗺️ 카카오맵 페이지 접속 중...");
-
-        // 리뷰 탭이 포함된 URL로 접속 (#comment 해시)
-        const reviewUrl = url.includes("#") ? url : `${url}#comment`;
-        await page.goto(reviewUrl, { waitUntil: "networkidle", timeout: 20000 });
-
-        // 리뷰 섹션이 로드될 때까지 대기
-        await page.waitForTimeout(3000);
-
-        // 후기 탭 클릭 시도 (있으면)
-        try {
-            const reviewTab = page.locator('a[href*="comment"], .tab_review, [data-target="comment"]').first();
-            if (await reviewTab.isVisible({ timeout: 2000 })) {
-                await reviewTab.click();
-                await page.waitForTimeout(2000);
-            }
-        } catch {
-            // 후기 탭이 없으면 무시 (이미 리뷰 화면일 수 있음)
+        const target = new URL(url);
+        if (target.hostname === "map.kakao.com" && /^\/place\/\d+/.test(target.pathname)) {
+            target.searchParams.set("placePanelTab", "review");
+        } else {
+            target.hash = "comment";
         }
 
-        // 정렬 변경 (sortOrder에 따라: 'latest' = 최신 순, 'relevant' = 유용한 순)
-        if (sortOrder === 'latest') {
-            try {
-                const sortBtn = page.locator('button.btn_sort').first();
-                if (await sortBtn.isVisible({ timeout: 2000 })) {
-                    const currentSortText = await sortBtn.innerText().catch(() => '');
-                    if (currentSortText.includes('최신')) {
-                        console.log("📅 정렬: 이미 최신 순 — 건너뜀");
-                    } else {
-                        await sortBtn.click();
-                        await page.waitForTimeout(500);
-                        const newestOption = page.locator('a.link_sort:has-text("최신 순")').first();
-                        if (await newestOption.isVisible({ timeout: 2000 })) {
-                            await newestOption.click();
-                            console.log("📅 정렬: 최신 순으로 변경");
-                        } else {
-                            // 옵션 못 찾으면 정렬 버튼 재클릭(토글 닫기)
-                            await sortBtn.click();
-                            console.log("⚠️ 최신 순 옵션 없음 — 드롭다운 토글 닫기");
-                        }
-                        await page.waitForTimeout(3000);
-                    }
-                }
-            } catch {
-                console.log("⚠️ 정렬 변경 실패 — 기본 정렬로 진행");
+        const response = await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 30000 });
+        if (response && !response.ok()) {
+            throw new Error("카카오맵 접속 실패 HTTP " + response.status());
+        }
+
+        const panel = page.locator('iframe[id="placePanel.frame"]');
+        const frame = panel.contentFrame();
+        const section = frame.locator(".section_review");
+        const items = section.locator(".inner_review");
+        const empty = frame.locator(".link_review").filter({ hasText: /^후기\s*0\s*개$/ });
+        await items.first().or(empty.first()).first().waitFor({ state: "visible", timeout: 20000 });
+        if (await empty.first().isVisible() && !(await items.first().isVisible())) return null;
+
+        if (sortOrder === "latest") {
+            const sort = section.locator("button.btn_sort").first();
+            if (await sort.isVisible() && !(await sort.innerText()).includes("최신")) {
+                await sort.click({ timeout: 5000 });
+                await section.locator("a.link_sort").filter({ hasText: /최신\s*순/ }).first().click({ timeout: 5000 });
+                await sort.filter({ hasText: "최신" }).waitFor({ timeout: 5000 });
+                await items.first().waitFor({ state: "visible", timeout: 10000 });
+                console.log("📅 카카오맵 최신 순 선택 완료");
             }
         }
 
-        // '더보기' 버튼 클릭 → 리뷰 추가 로드
-        if (maxReviews > 5) {
-            const clickCount = Math.ceil((maxReviews - 5) / 10);
-            console.log(`📜 '더보기' 버튼 ${clickCount}회 클릭 시도...`);
-            for (let i = 0; i < clickCount; i++) {
-                try {
-                    const moreBtn = page.locator('.btn_more, a.link_more, button:has-text("더보기"), a:has-text("더보기")').first();
-                    if (await moreBtn.isVisible({ timeout: 2000 })) {
-                        await moreBtn.click();
-                        await page.waitForTimeout(1500);
-                    } else break;
-                } catch { break; }
-            }
-        }
-
-        // ★ 카카오맵: fullPage screenshot 사용
-        // element screenshot은 고정 탭 헤더가 첫 번째 리뷰를 가리므로
-        // fullPage로 전체를 캡처하고 Gemini가 리뷰만 분석
-        console.log("📸 카카오맵 fullPage 캡처 (고정 헤더 가림 방지)");
-        const screenshot = await page.screenshot({
-            type: "png",
-            fullPage: true,
-        });
-        return Buffer.from(screenshot);
+        // 패널 내부는 별도로 스크롤된다. 지도 전체 대신 후기 패널만 전송한다.
+        console.log("📸 카카오맵 후기 목록 로드 완료: " + await items.count() + "개 (목표 " + maxReviews + "개)");
+        return panel.screenshot({ type: "png", timeout: 15000 });
     }
+
 
     /**
      * 구글 플레이스 리뷰 캡처 (통합검색 방식)
@@ -520,16 +475,14 @@ export class VisionCrawler {
             } catch (err: any) {
                 console.error(`⚠️ Gemini Vision 실패 (시도 ${attempt}/2):`, err.message);
                 if (attempt === 2) {
-                    console.error("❌ Gemini Vision 2회 시도 모두 실패");
-                    return [];
+                    throw new Error("Gemini Vision 리뷰 분석에 2회 실패했습니다.");
                 }
                 await new Promise(r => setTimeout(r, 2000));
             }
         }
 
         if (!result || !result.reviews || !Array.isArray(result.reviews)) {
-            console.warn("⚠️ Gemini Vision 응답에 리뷰 데이터 없음");
-            return [];
+            throw new Error("Gemini Vision 응답에 리뷰 목록이 없습니다.");
         }
 
         // JSON → PostData[] 변환

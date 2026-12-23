@@ -183,6 +183,7 @@ export class MonitoringService {
                 if (!targetPlaces || targetPlaces.length === 0) {
                     console.warn('⚠️ targetPlaces가 비어있습니다.');
                 } else {
+                    let kakaoError: unknown;
                     try {
                         for (const place of targetPlaces) {
                             let reviews: any[] = [];
@@ -201,9 +202,15 @@ export class MonitoringService {
                                 // 카카오맵 — 비주얼 스크래핑 (Playwright + Gemini Vision)
                                 const sortOrder = (place.sortOrder === 'latest' ? 'latest' : 'relevant') as "latest" | "relevant";
                                 console.log(`📸 카카오맵 비주얼 스크래핑: ${place.url} (정렬: ${sortOrder})`);
-                                reviews = await this.visionCrawler.crawlByVision(
-                                    place.url, 'kakaomap', template.collectCount, sortOrder
-                                );
+                                try {
+                                    reviews = await this.visionCrawler.crawlByVision(
+                                        place.url, 'kakaomap', template.collectCount, sortOrder
+                                    );
+                                } catch (error) {
+                                    kakaoError = error;
+                                    console.error("❌ 카카오맵 수집 실패:", error);
+                                    continue;
+                                }
 
                             } else if (place.platform === 'naverplace') {
                                 const placeId = this.extractPlaceId(place.url, place.platform);
@@ -220,6 +227,7 @@ export class MonitoringService {
                     } finally {
                         await this.placeCrawler.close();
                     }
+                    if (kakaoError && posts.length === 0) throw kakaoError;
                 }
             } else {
                 // ===== 통합검색(integrated) 처리 =====
